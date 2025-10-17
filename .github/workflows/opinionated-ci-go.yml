@@ -1,0 +1,880 @@
+name: "Golang Opinionated CI"
+
+on:
+  workflow_call:
+    inputs:
+      repo-name:
+        required: false
+        type: string
+        default: ${{ github.event.repository.name }}
+      repo-tag:
+        required: false
+        type: string
+        default: ${{ github.ref }}
+      repo-sha:
+        required: false
+        type: string
+        default: ${{ github.sha }}
+      repo-migrated:
+        required: false
+        type: boolean
+        default: false
+
+    secrets:
+      TOKEN_GITHUB_WRITE:
+        required: false
+      SONAR_TOKEN:
+        required: false
+      SONAR_HOST_URL:
+        required: false
+      DOCKER_USERNAME:
+        required: false
+      DOCKER_PASSWORD:
+        required: false
+    outputs:
+      go_version:
+        description: "Go version from go.mod"
+        value: ${{ jobs.tests.outputs.go_version }}
+      playwright_version:
+        description: "Playwright version from playwright binary using playwright-go"
+        value: ${{ jobs.tests.outputs.playwright_version }}
+      playwright_go_version:
+        description: "Playwright-Go version from go.mod"
+        value: ${{ jobs.tests.outputs.playwright_go_version }}
+      docker_tag:
+        description: "Generated Docker tag for the build"
+        value: ${{ jobs.tests.outputs.docker_tag }}
+      executables:
+        description: "List of built executables for image retagging"
+        value: ${{ jobs.tests.outputs.matrix }}
+      cleaned_repo_name:
+        description: "Cleaned repository name for Docker images (lowercase, no invalid characters)"
+        value: ${{ jobs.tests.outputs.cleaned_repo_name }}
+
+permissions:
+  # required for all workflows
+  security-events: write
+
+  # required to fetch internal or private CodeQL packs
+  packages: read
+
+  # only required for workflows in private repositories
+  actions: read
+  contents: read
+
+env:
+  GOTESTSUM: v1.13.0
+  GO: 1.25.3
+  # Performance optimizations
+  GOPROXY: https://proxy.golang.org,direct
+  GOFLAGS: -mod=readonly
+
+jobs:
+  tests:
+    name: Build binary, run tests and static analysis
+    runs-on: appdirect-self-hosted-runners
+    outputs:
+      go_version: ${{ steps.go_version.outputs.go_version }}
+      playwright_version: ${{ steps.playwright.outputs.playwright_version }}
+      playwright_go_version: ${{ steps.playwright.outputs.playwright_go_version }}
+      matrix: ${{ steps.build.outputs.executables }}
+      docker_tag: ${{ steps.docker_tag.outputs.docker_tag }}
+      cleaned_repo_name: ${{ steps.docker_tag.outputs.cleaned_repo_name }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: AppDirect/${{ inputs.repo-name }}
+          ref: ${{ inputs.repo-tag }}
+          token: ${{ secrets.TOKEN_GITHUB_WRITE || secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Parse Go configuration from config.yaml
+        id: go-config
+        run: |
+          # Parse Go-specific configuration from .deployments/config.yaml
+          # This replaces the config parsing that was previously done in opinionated-ci.yml
+
+          if [ -f .deployments/config.yaml ]; then
+            echo "Found .deployments/config.yaml, parsing Go configuration..."
+            
+            # Parse test configuration
+            config_tests_tags=$(yq '.integration.go.tests.tags // ""' .deployments/config.yaml)
+            config_tests_setup=$(yq '.integration.go.tests.setup-environment // ""' .deployments/config.yaml)
+            
+            # Parse build configuration  
+            config_build_tags=$(yq '.integration.go.build.tags // ""' .deployments/config.yaml)
+            config_build_cgo=$(yq '.integration.go.build.cgo // false' .deployments/config.yaml)
+            
+            # Export per-executable Docker configurations to a file for later use
+            if yq -e '.integration.go.docker.executables' .deployments/config.yaml > /dev/null 2>&1; then
+              echo "Found per-executable Docker configuration"
+              yq eval '.integration.go.docker.executables | to_entries[] | .key + "=" + .value.base-image' .deployments/config.yaml > docker-executable-config.txt
+            else
+              echo "No per-executable Docker configuration found"
+              touch docker-executable-config.txt
+            fi
+            
+            echo "Config file values:"
+            echo "  tests.tags: '$config_tests_tags'"
+            echo "  tests.setup-environment: '$config_tests_setup'"
+            echo "  build.tags: '$config_build_tags'"
+            echo "  build.cgo: '$config_build_cgo'"
+            if [ -s docker-executable-config.txt ]; then
+              echo "  docker.executables:"
+              while IFS= read -r line; do
+                echo "    $line"
+              done < docker-executable-config.txt
+            fi
+          else
+            echo "No .deployments/config.yaml found, using defaults"
+            config_tests_tags=""
+            config_tests_setup=""
+            config_build_tags=""
+            config_build_cgo="false"
+            touch docker-executable-config.txt
+          fi
+
+          # Use config file values with sensible defaults
+          final_tests_tags="${config_tests_tags:-none}"
+          final_build_tags="${config_build_tags:-none}"
+          final_setup_environment="${config_tests_setup:-}"
+          final_cgo="${config_build_cgo:-false}"
+
+          echo "Final resolved values:"
+          echo "  tests-tags: '$final_tests_tags'"
+          echo "  build-tags: '$final_build_tags'"
+          echo "  setup-tests-environment: '$final_setup_environment'"
+          echo "  cgo: '$final_cgo'"
+
+          # Export for use in subsequent steps
+          {
+            echo "tests_tags=$final_tests_tags"
+            echo "build_tags=$final_build_tags"
+            echo "setup_environment=$final_setup_environment"
+            echo "cgo=$final_cgo"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Get Go version
+        id: go_version
+        run: echo "go_version=$GO" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00
+        with:
+          go-version: ${{ steps.go_version.outputs.go_version }}
+          cache: false
+
+      - name: Prepare for go cache
+        run: |
+          echo "GO_CACHE=$(go env GOCACHE)" | tee -a "$GITHUB_ENV"
+          echo "GO_MODCACHE=$(go env GOMODCACHE)" | tee -a "$GITHUB_ENV"
+          echo "GO_VERSION=$(go env GOVERSION | tr -d 'go')" | tee -a "$GITHUB_ENV"
+
+          # Smart cache management: clean selectively to maintain <2GB per cache
+          sudo rm -rf "$(go env GOMODCACHE)" "$(go env GOCACHE)"
+
+      - name: Setup read-only cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ${{ env.GO_MODCACHE }}
+            ${{ env.GO_CACHE }}
+          key: setup-go-${{ runner.os }}-go-${{ env.GO_VERSION }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            setup-go-${{ runner.os }}-go-${{ env.GO_VERSION }}-
+            setup-go-${{ runner.os }}-go-
+            setup-go-${{ runner.os }}-
+
+      - name: Cleanup cache to prevent excessive buildup
+        if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
+        run: |
+          # Set cache directories for cleanup
+          CACHE_DIR="$(go env GOCACHE)"
+          MODCACHE_DIR="$(go env GOMODCACHE)"
+
+          # Clean build cache if it exists and is too large
+          if [ -d "$CACHE_DIR" ]; then
+            CACHE_SIZE_KB=$(du -sk "$CACHE_DIR" 2>/dev/null | cut -f1 || echo 0)
+            if [ "$CACHE_SIZE_KB" -gt 1048576 ]; then  # 1GB in KB
+              echo "Build cache too large ($(du -sh "$CACHE_DIR" | cut -f1)), trimming..."
+              # Remove test cache and old build artifacts, keep recent ones
+              go clean -testcache
+              find "$CACHE_DIR" -type f -atime +3 -delete 2>/dev/null || true
+              echo "Build cache after trim: $(du -sh "$CACHE_DIR" | cut -f1)"
+            fi
+          fi
+
+          # Clean module cache if too large (modules are redownloadable)
+          if [ -d "$MODCACHE_DIR" ]; then
+            MODCACHE_SIZE_KB=$(du -sk "$MODCACHE_DIR" 2>/dev/null | cut -f1 || echo 0)
+            if [ "$MODCACHE_SIZE_KB" -gt 1048576 ]; then  # 1GB in KB
+              echo "Module cache too large ($(du -sh "$MODCACHE_DIR" | cut -f1)), cleaning..."
+              sudo rm -rf "$MODCACHE_DIR"
+            fi
+          fi
+
+      - name: Setup golang private repository access
+        env:
+          TOKEN: ${{ secrets.TOKEN_GITHUB_WRITE }}
+        run: |
+          go env -w GOPRIVATE="github.com/AppDirect"
+          git config --global "url.https://$TOKEN@github.com/.insteadOf" https://github.com/
+
+      - name: Pre-download dependencies and warm cache
+        run: |
+          echo "Pre-downloading all dependencies..."
+          go mod download -x || true
+          echo "Pre-building standard library for faster cross-compilation..."
+          GOOS=linux GOARCH=amd64 go build std 2>/dev/null || true
+          GOOS=linux GOARCH=arm64 go build std 2>/dev/null || true
+
+      - name: Get Playwright-Go version
+        id: playwright
+        run: |
+          playwright_go_version=$(go list -m all | grep github.com/playwright-community/playwright-go | awk '{print $2}')
+          if [ -z "$playwright_go_version" ]; then
+            echo "playwright_go_version=none" >> "$GITHUB_OUTPUT"
+            echo "playwright_version=none" >> "$GITHUB_OUTPUT"
+          else
+            playwright_version=$(go run "github.com/playwright-community/playwright-go/cmd/playwright@$playwright_go_version" --version |cut -d " " -f 2)
+            echo "playwright_go_version=$playwright_go_version" >> "$GITHUB_OUTPUT"
+            echo "playwright_version=$playwright_version" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install gotestsum
+        uses: jaxxstorm/action-install-gh-release@6096f2a2bbfee498ced520b6922ac2c06e990ed2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          repo: gotestyourself/gotestsum
+          tag: ${{ env.GOTESTSUM }}
+          cache: ${{ github.ref == 'refs/heads/master' && 'enable' || 'disable' }}
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@f443b600d91635bebf5b0d9ebc620189c0d6fba5
+        with:
+          languages: go
+          build-mode: manual
+          config-file: ./.github/codeql-config/codeql-config.yml
+          queries: security-extended,security-and-quality,./.github/codeql-config/queries
+          ram: 8192
+          threads: 0
+          timeout: 900
+
+      - name: Install timing insight tool
+        run: go install github.com/getvictor/goteststats@latest
+
+      - name: Check if we should run golangci-lint
+        id: golangci-lint-check
+        run: |
+          if [ -f .golangci.yml ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "cwd=." >> "$GITHUB_OUTPUT"
+          elif [ -f go.mod ]; then
+            echo "cwd=." >> "$GITHUB_OUTPUT"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            count=$(find . -name 'go.mod' | wc -l)
+            if [ "$count" -eq 1 ]; then
+              echo "cwd=$(find . -name 'go.mod' -exec dirname {} \;)" >> "$GITHUB_OUTPUT"
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Running static analysis with golangci-lint
+        if: steps.golangci-lint-check.outputs.run == 'true'
+        uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9
+        # FIXME: We didn't run golangci-lint before, so we have errors to fix
+        continue-on-error: true
+        with:
+          args: --timeout=30m
+          skip-save-cache: ${{ !(github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}
+          working-directory: ${{ steps.golangci-lint-check.outputs.cwd }}
+          only-new-issues: ${{ !(github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}
+
+      - name: Check if there are any tests
+        id: tests
+        run: |
+          find . -name '*_test.go' | grep . >> /dev/null && found=true || found=false
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+
+      - name: Setup tests environment if necessary
+        if: ${{ steps.go-config.outputs.setup_environment != '' && steps.tests.outputs.found == 'true' }}
+        run: ${{ steps.go-config.outputs.setup_environment }}
+
+      - name: Run tests
+        if: steps.tests.outputs.found == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.TOKEN_GITHUB_WRITE || secrets.GITHUB_TOKEN }}
+          TAGS: ${{ steps.go-config.outputs.tests_tags }}
+        run: |
+          mkdir -p coverage
+          echo "mode: atomic" > "coverage/coverage.txt"
+
+          PARALLEL=$(nproc || echo 4)
+          echo "Running tests with parallelism: $PARALLEL"
+
+          # locate and run tests where a go.mod is found
+          find . -name go.mod -print0 |
+            while IFS= read -r -d '' location; do
+              dir=$(dirname "$location")
+              echo "Running tests in $dir"
+              cd "$dir"
+                TESTCONTAINERS_RYUK_DISABLED=true TC_HOST=host.docker.internal CGO_ENABLED=1 gotestsum --format testdox --jsonfile step-tests.json --rerun-fails --packages="./..." -- -p "$PARALLEL" -v --tags="$TAGS" -covermode=atomic -coverprofile=step-coverage.txt
+                echo
+                echo "Timing information for $dir"
+                goteststats < step-tests.json
+              cd - > /dev/null
+              grep -v "mode: atomic" "$dir/step-coverage.txt" >> "coverage/coverage.txt" || true
+              cat "$dir/step-tests.json" >> "tests.json"
+            done
+
+      - name: Build all binaries
+        id: build
+        env:
+          TAGS: ${{ steps.go-config.outputs.build_tags }}
+          CGO_ENABLED: ${{ steps.go-config.outputs.cgo == 'true' && '1' || '0' }}
+        run: |
+          # locate and build everything where a go.mod is found
+          mkdir -p executables
+
+          # Create temporary file to store executable names
+          executables_file=$(mktemp)
+          base=$(pwd)
+
+          # Optimization flags for smaller and faster builds
+          BUILD_FLAGS=("-ldflags=-s -w" "-trimpath")
+
+          find . -name go.mod -print0 |
+            while IFS= read -r -d '' location; do
+              dir=$(dirname "$location")
+              executable=$(basename "$dir")
+              if [[ "$dir" == "." ]]; then
+                executable="${{ inputs.repo-name }}"
+              fi
+              
+              cd "$dir"
+              
+              # Check if there are any non-test Go files (buildable packages)
+              if find . -name "*.go" ! -name "*_test.go" -print -quit | grep -q .; then
+                # Find main packages in this module
+                main_packages=$(go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./... 2>/dev/null | grep -v '^$' || true)
+                
+                if [ -n "$main_packages" ]; then
+                  # Build each main package
+                  for pkg in $main_packages; do
+                    # If there's only one main package, use the original executable name
+                    # Otherwise, append the package name to make it unique
+                    pkg_count=$(echo "$main_packages" | wc -l | tr -d ' ')
+                    if [ "$pkg_count" -eq 1 ]; then
+                      output_name="$executable"
+                    else
+                      # Extract the last part of the package path for naming
+                      pkg_name=$(echo "$pkg" | awk -F'/' '{print $NF}')
+                      output_name="${executable}-${pkg_name}"
+                    fi
+                    
+                    echo "$output_name" >> "$executables_file"
+                    echo "Building $output_name from package $pkg in $dir to $base/executables"
+                    
+                    # Build both architectures in parallel
+                    (CGO_ENABLED="$CGO_ENABLED" GOOS=linux GOARCH=amd64 go build "${BUILD_FLAGS[@]}" --tags="$TAGS" -o "$base/executables/${output_name}-amd64" "$pkg" && echo "✓ Built ${output_name}-amd64") &
+                    pid_amd64=$!
+                    
+                    (CGO_ENABLED="$CGO_ENABLED" CC=aarch64-linux-gnu-gcc GOOS=linux GOARCH=arm64 go build "${BUILD_FLAGS[@]}" --tags="$TAGS" -o "$base/executables/${output_name}-arm64" "$pkg" && echo "✓ Built ${output_name}-arm64") &
+                    pid_arm64=$!
+                    
+                    # Wait for both builds to complete and check they succeeded
+                    if ! wait $pid_amd64; then
+                      echo "❌ AMD64 build failed for $output_name"
+                      exit 1
+                    fi
+                    if ! wait $pid_arm64; then
+                      echo "❌ ARM64 build failed for $output_name"
+                      exit 1
+                    fi
+                  done
+                else
+                  echo "No main packages found in $dir, skipping build"
+                fi
+              else
+                # Only test files - check if this is a package main that can be built as a test binary
+                if find . -name "*_test.go" -print -quit | grep -q .; then
+                  # Check if test files are in package main (can be compiled as test binary)
+                  if grep -q "^package main" ./*_test.go 2>/dev/null; then
+                    output_name="${executable}-test"
+                    echo "$output_name" >> "$executables_file"
+                    echo "Building test binary $output_name in $dir to $base/executables"
+                    
+                    # Build both architectures in parallel
+                    (CGO_ENABLED="$CGO_ENABLED" GOOS=linux GOARCH=amd64 go test -c "${BUILD_FLAGS[@]}" --tags="$TAGS" -o "$base/executables/${output_name}-amd64" ./... && echo "✓ Built test ${output_name}-amd64") &
+                    test_pid_amd64=$!
+                    
+                    (CGO_ENABLED="$CGO_ENABLED" CC=aarch64-linux-gnu-gcc GOOS=linux GOARCH=arm64 go test -c "${BUILD_FLAGS[@]}" --tags="$TAGS" -o "$base/executables/${output_name}-arm64" ./... && echo "✓ Built test ${output_name}-arm64") &
+                    test_pid_arm64=$!
+                    
+                    # Wait for both test builds to complete and check they succeeded
+                    if ! wait $test_pid_amd64; then
+                      echo "❌ AMD64 test build failed for $output_name"
+                      exit 1
+                    fi
+                    if ! wait $test_pid_arm64; then
+                      echo "❌ ARM64 test build failed for $output_name"
+                      exit 1
+                    fi
+                  else
+                    echo "Test files found but not in package main, skipping test binary build"
+                  fi
+                else
+                  echo "No Go files found in $dir, skipping"
+                fi
+              fi
+              
+              cd - > /dev/null
+            done
+
+          # Generate JSON output from the file and clean executable names
+          if [[ -s "$executables_file" ]]; then
+            # Function to clean executable names (same as Docker image names)
+            clean_name() {
+              local name="$1"
+              # Convert to lowercase and replace invalid characters with hyphens
+              echo "$name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | sed 's/--*/-/g' | sed 's/^-\|-$//g'
+            }
+            
+            # Create cleaned executables file and rename actual files
+            cleaned_executables_file=$(mktemp)
+            while IFS= read -r executable; do
+              cleaned_executable=$(clean_name "$executable")
+              echo "Original executable: $executable → Cleaned: $cleaned_executable"
+              
+              # Rename the actual executable files to match the cleaned names (only if different)
+              if [ "$executable" != "$cleaned_executable" ]; then
+                if [ -f "executables/${executable}-amd64" ]; then
+                  mv "executables/${executable}-amd64" "executables/${cleaned_executable}-amd64"
+                  echo "Renamed ${executable}-amd64 → ${cleaned_executable}-amd64"
+                fi
+                if [ -f "executables/${executable}-arm64" ]; then
+                  mv "executables/${executable}-arm64" "executables/${cleaned_executable}-arm64"
+                  echo "Renamed ${executable}-arm64 → ${cleaned_executable}-arm64"
+                fi
+              else
+                echo "No rename needed for $executable (already clean)"
+              fi
+              
+              echo "$cleaned_executable" >> "$cleaned_executables_file"
+            done < "$executables_file"
+            
+            json_executables=$(jq -R . < "$cleaned_executables_file" | jq -s -c .)
+            echo "executables={\"executable\":$json_executables}" >> "$GITHUB_OUTPUT"
+
+            echo "Executables: {\"executable\":$json_executables}"
+            
+            # Clean up temporary files
+            rm "$cleaned_executables_file"
+          else
+            echo "Executables: {\"executable\":[]}"
+            echo "executables={\"executable\":[]}" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Clean up temporary file
+          rm "$executables_file"
+
+      - name: Generate Docker tag and clean names
+        id: docker_tag
+        run: |
+          # Function to clean Docker image names and executable names
+          # Removes uppercase characters and invalid characters, keeps only a-z, 0-9, and hyphens
+          clean_name() {
+            local name="$1"
+            # Convert to lowercase and replace invalid characters with hyphens
+            echo "$name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | sed 's/--*/-/g' | sed 's/^-\|-$//g'
+          }
+
+          # Generate meaningful Docker tags based on Git ref type
+          raw_tag="${{ inputs.repo-tag }}"
+          repo_sha="${{ inputs.repo-sha }}"
+          short_sha="${repo_sha:0:7}"
+
+          echo "Original tag: $raw_tag"
+          echo "Short SHA: $short_sha"
+
+          # Generate appropriate tag based on ref type
+          if [[ "$raw_tag" == "refs/heads/main" ]] || [[ "$raw_tag" == "refs/heads/master" ]] || [[ "$raw_tag" == "refs/heads/develop" ]]; then
+            # Main branches get 'latest' tag
+            docker_tag="latest"
+            echo "🏷️ Main branch detected → using 'latest' tag"
+            
+          elif [[ "$raw_tag" == refs/pull/* ]]; then
+            # Pull requests: refs/pull/665/merge → pr-665-a1b2c3d (with SHA for uniqueness)
+            temp="${raw_tag#refs/pull/}"  # Remove refs/pull/ prefix
+            pr_number="${temp%%/*}"        # Extract everything before first /
+            docker_tag="pr-$pr_number-$short_sha"
+            echo "🔀 Pull request detected (#$pr_number) → using 'pr-$pr_number-$short_sha' tag"
+            
+          elif [[ "$raw_tag" == refs/tags/* ]]; then
+            # Tags: refs/tags/v1.2.3 → v1.2.3
+            version_tag="${raw_tag#refs/tags/}"
+            # Keep only valid Docker tag characters and convert to lowercase
+            docker_tag=$(echo "$version_tag" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9._-')
+            echo "🏷️ Version tag detected → using '$docker_tag' tag"
+            
+          elif [[ "$raw_tag" == refs/heads/* ]]; then
+            # Feature branches: refs/heads/feature/abc → feature-abc-a1b2c3d (with SHA)
+            branch_name="${raw_tag#refs/heads/}"
+            # Replace / with - and clean up, then add short SHA for uniqueness
+            clean_branch=$(echo "$branch_name" | tr '/' '-' | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9._-')
+            docker_tag="$clean_branch-$short_sha"
+            echo "🌿 Feature branch detected ($branch_name) → using '$docker_tag' tag (with SHA for uniqueness)"
+            
+          else
+            # Fallback: clean up any other ref format and add SHA
+            clean_ref=$(echo "$raw_tag" | tr '/' '-' | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9._-')
+            docker_tag="$clean_ref-$short_sha"
+            echo "❓ Unknown ref format → using '$docker_tag' tag (with SHA for uniqueness)"
+          fi
+
+          # Remove leading dots and hyphens (Docker requirement)
+          while [[ "$docker_tag" =~ ^[.-] ]]; do
+            docker_tag="${docker_tag:1}"
+          done
+
+          # Truncate to 128 characters if needed (Docker requirement)
+          docker_tag="${docker_tag:0:128}"
+
+          echo "Final Docker tag: $docker_tag"
+          echo "docker_tag=$docker_tag" >> "$GITHUB_OUTPUT"
+
+          # Clean the repository name for Docker image names
+          cleaned_repo_name=$(clean_name "${{ inputs.repo-name }}")
+          echo "Original repo name: ${{ inputs.repo-name }}"
+          echo "Cleaned repo name: $cleaned_repo_name"
+          echo "cleaned_repo_name=$cleaned_repo_name" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Dockerfiles for executables with custom base images
+        run: |
+          # === Variable Substitution System ===
+          # Collect all available variables for base image substitution
+          echo "=== Setting up variable substitution ==="
+
+          # Collect variables from step outputs and environment
+          GO_VERSION="${{ env.GO_VERSION }}"
+          PLAYWRIGHT_VERSION="${{ steps.playwright.outputs.playwright_version }}"
+          PLAYWRIGHT_GO_VERSION="${{ steps.playwright.outputs.playwright_go_version }}"
+
+          echo "Available variables for base image substitution:"
+          echo "  GO_VERSION='$GO_VERSION'"
+          echo "  PLAYWRIGHT_VERSION='$PLAYWRIGHT_VERSION'"
+          echo "  PLAYWRIGHT_GO_VERSION='$PLAYWRIGHT_GO_VERSION'"
+
+          # Function to perform variable substitution in base image strings
+          substitute_variables() {
+            local input="$1"
+            local result="$input"
+            
+            # Substitute each variable using bash parameter expansion (shellcheck compliant)
+            # This makes it easy to extend with new variables over time
+            result="${result//\$\{GO_VERSION\}/$GO_VERSION}"
+            result="${result//\$\{PLAYWRIGHT_VERSION\}/$PLAYWRIGHT_VERSION}"
+            result="${result//\$\{PLAYWRIGHT_GO_VERSION\}/$PLAYWRIGHT_GO_VERSION}"
+            
+            # Future variables can be easily added here:
+            # result="${result//\$\{NEW_VARIABLE\}/$new_variable}"
+            
+            echo "$result"
+          }
+
+          # Only generate Dockerfiles for executables that have custom base image configurations
+          if [ -s docker-executable-config.txt ]; then
+            echo "Found custom base image configurations, generating custom Dockerfiles..."
+            
+            while IFS='=' read -r executable custom_base_image; do
+              if [ -n "$custom_base_image" ]; then
+                echo "=== Generating custom Dockerfile for: $executable ==="
+                
+                # Apply variable substitution to the base image
+                if [[ "$custom_base_image" == *"\${"* ]]; then
+                  original_base_image="$custom_base_image"
+                  custom_base_image=$(substitute_variables "$custom_base_image")
+                  echo "🔄 Variable substitution: '$original_base_image' → '$custom_base_image'"
+                else
+                  echo "Using base image (no variables): $custom_base_image"
+                fi
+                
+                # Generate simple Dockerfile with custom base image
+                cat > "executables/$executable-Dockerfile" << EOF
+          FROM $custom_base_image
+          ARG TARGETARCH
+
+          WORKDIR /
+
+          # Copy the executable
+          COPY --chmod=555 ${executable}-\${TARGETARCH} /executable
+
+          ENTRYPOINT ["/executable"]
+          EOF
+                echo "✅ Generated custom Dockerfile for $executable"
+              fi
+            done < docker-executable-config.txt
+          else
+            echo "No custom base image configurations found, will use standard CGO/non-CGO Dockerfiles"
+          fi
+
+      - name: Generate all Dockerfile without CGO_ENABLED
+        if: ${{ steps.go-config.outputs.cgo != 'true' }}
+        run: |
+          executables='${{ toJson(fromJson(steps.build.outputs.executables).executable) }}'
+          executables=$(echo "$executables" | jq -r '.[]')
+
+          # shellcheck disable=SC2086
+          for executable in $executables; do
+            # Skip if custom Dockerfile already exists
+            if [ -f "executables/$executable-Dockerfile" ]; then
+              echo "⏭️ Skipping $executable (custom Dockerfile already exists)"
+              continue
+            fi
+            
+            echo "🔨 Generating standard non-CGO Dockerfile for: $executable"
+            cat > "executables/$executable-Dockerfile" << EOF
+          FROM --platform=\$BUILDPLATFORM docker.appdirect.tools/library/debian:stable-slim AS builder
+          RUN --mount=type=cache,sharing=locked,id=apt,target=/var/lib/apt apt-get update && apt-get install -y ca-certificates tzdata && apt-get -qy autoremove && apt-get clean && update-ca-certificates
+
+          FROM gcr.io/distroless/static:nonroot AS production
+          ARG TARGETARCH
+
+          WORKDIR /
+
+          # Need SSL certs for MongoDB Atlas
+          COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+          COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+          COPY --chmod=555 --chown=nonroot:nonroot ${executable}-\${TARGETARCH} /executable
+
+          USER 65532:65532
+
+          ENTRYPOINT ["/executable"]
+          EOF
+          done
+
+      - name: Generate all Dockerfile with CGO_ENABLED
+        if: ${{ steps.go-config.outputs.cgo == 'true' }}
+        run: |
+          executables='${{ toJson(fromJson(steps.build.outputs.executables).executable) }}'
+          executables=$(echo "$executables" | jq -r '.[]')
+
+          # shellcheck disable=SC2086
+          for executable in $executables; do
+            # Skip if custom Dockerfile already exists
+            if [ -f "executables/$executable-Dockerfile" ]; then
+              echo "⏭️ Skipping $executable (custom Dockerfile already exists)"
+              continue
+            fi
+            
+            echo "🔨 Generating standard CGO Dockerfile for: $executable"
+            cat > "executables/$executable-Dockerfile" << EOF
+          FROM docker.appdirect.tools/library/debian:stable-slim
+          ARG TARGETARCH
+
+          RUN --mount=type=cache,sharing=locked,id=apt,target=/var/lib/apt apt-get update && apt-get install -y ca-certificates tzdata libcurl4 librdkafka1 && apt-get -qy autoremove && apt-get clean && update-ca-certificates
+          RUN groupadd -g 1000 nonroot && useradd --uid 1000 --gid 1000 nonroot
+
+          WORKDIR /
+
+          # Need SSL certs for MongoDB Atlas
+          COPY --chmod=555 --chown=nonroot:nonroot ${executable}-\${TARGETARCH} /executable
+
+          USER 1000:1000
+
+          ENTRYPOINT ["/executable"]
+          EOF
+          done
+
+      - name: Upload Dockerfile and executable to artifact for matrix assemblage
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success()
+        with:
+          name: Prepared Dockerfile - ${{ inputs.repo-name }}
+          path: executables/
+
+      - name: Perform CodeQL Analysis
+        # Optimized CodeQL configuration with high-precision queries to reduce false positives
+        # Removed continue-on-error to ensure real security issues are caught
+        uses: github/codeql-action/analyze@f443b600d91635bebf5b0d9ebc620189c0d6fba5
+        with:
+          category: "/language:go/high-precision"
+          ref: ${{ inputs.repo-tag }}
+          sha: ${{ inputs.repo-sha }}
+          upload: ${{(inputs.repo-name == 'actions' || github.repository != 'AppDirect/actions') && 'always' || 'never'}}
+
+      - name: Detect if SonarQube is configured for this repository
+        id: sonarqube
+        run: |
+          if [ -f go.mod ]; then
+            root_scan=true
+          else
+            root_scan=false
+          fi
+          if [ -f sonar-project.properties ]; then
+            sonar=true
+          else
+            sonar=false
+          fi
+          fork=false
+          if [ "${{ secrets.SONAR_TOKEN }}" == "" ]; then
+            fork=true
+            sonar=false
+          fi
+          if [ "${{ secrets.SONAR_HOST_URL }}" == "" ]; then
+            fork=true
+            sonar=false
+          fi
+          { echo "fork=$fork";
+            echo "sonar=$sonar";
+            echo "root_scan=$root_scan"; } >> "$GITHUB_OUTPUT"
+
+      - name: Report if SonarQube is not configured
+        if: steps.sonarqube.outputs.sonar == 'false' && steps.sonarqube.outputs.fork == 'false'
+        run: |
+          echo "> [!WARNING]" >> "$GITHUB_STEP_SUMMARY"
+          echo "> SonarQube is not configured for this repository. Please add a sonar-project.properties file to enable SonarQube analysis." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report if SonarQube is not available
+        if: steps.sonarqube.outputs.sonar == 'false' && steps.sonarqube.outputs.fork == 'true'
+        run: |
+          echo "> [!WARNING]" >> "$GITHUB_STEP_SUMMARY"
+          echo "> SonarQube result can not be pushed from a PR triggered by a forked repository for security reason." >> "$GITHUB_STEP_SUMMARY"
+
+      # Needed by SonarQube Scan
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        if: steps.sonarqube.outputs.sonar == 'true' && steps.sonarqube.outputs.root_scan == 'true'
+        with:
+          node-version: 18
+
+      - name: SonarQube Scan
+        uses: sonarsource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602
+        if: steps.sonarqube.outputs.sonar == 'true' && steps.sonarqube.outputs.root_scan == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      - name: Upload failed screenshots to artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.playwright.outputs.playwright_version != 'none' && failure()
+        with:
+          name: Screenshots of ${{ inputs.repo-name}}
+          path: web/testdata/failed
+          retention-days: 7
+
+      - name: Upload test timing information to artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success()
+        with:
+          name: Tests output of ${{ inputs.repo-name }}
+          path: tests.json
+
+      - name: Save cache when working on master branch
+        if: github.ref == 'refs/heads/master'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ${{ env.GO_MODCACHE }}
+            ${{ env.GO_CACHE }}
+          key: setup-go-${{ runner.os }}-go-${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+
+      - name: Cache cleanup
+        if: github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          toclean=$(gh cache list --json id,key,lastAccessedAt --jq 'def ago(days): now - (days*24*3600) | strftime("%Y-%m-%d"); map( { (.key|tostring): . } ) | add | with_entries(select(.key |contains("golangci-lint.cache"))) | .[]|.lastAccessedAt |= (sub("\\.[[:digit:]]+Z"; "") | strptime("%Y-%m-%dT%H:%M:%S") | strftime("%Y-%m-%d")) | select(.lastAccessedAt < ago(1)) | .key')
+          echo "Clean golangci-lint cache"
+          for key in $toclean; do
+            echo "Cleaning cache $key"
+            gh cache delete "$key" || echo "Failed to delete cache $key"
+          done
+          toclean=$(gh cache list --json id,key,lastAccessedAt --jq 'def ago(days): now - (days*24*3600) | strftime("%Y-%m-%d"); map( { (.key|tostring): . } ) | add | with_entries(select(.key |contains("setup-go-Linux-go-"))) | .[]|.lastAccessedAt |= (sub("\\.[[:digit:]]+Z"; "") | strptime("%Y-%m-%dT%H:%M:%S") | strftime("%Y-%m-%d")) | select(.lastAccessedAt < ago(1)) | .key')
+          echo "Clean setup-go cache"
+          for key in $toclean; do
+            echo "Cleaning cache $key"
+            gh cache delete "$key" || echo "Failed to delete cache $key"
+          done
+
+  build-docker-images:
+    name: Build Docker Images
+    needs: tests
+    if: ${{ needs.tests.outputs.matrix != '[]' }}
+    strategy:
+      matrix: ${{ fromJson(needs.tests.outputs.matrix) }}
+    runs-on: appdirect-self-hosted-runners
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+
+      - name: Download artifacts
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: Prepared Dockerfile - ${{ inputs.repo-name }}
+          path: executables/
+
+      - name: Evaluate if we have secrets
+        id: has
+        env:
+          DOCKER_USERNAME: secrets.DOCKER_USERNAME
+          DOCKER_PASSWORD: secrets.DOCKER_PASSWORD
+        run: |
+          if [[ "$DOCKER_USERNAME" == "" ]] || [[ "$DOCKER_PASSWORD" == "" ]]; then
+            echo "secrets=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "secrets=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Log into Artifactory
+        # Skip Docker login for dependabot PRs or when Docker secrets are not available
+        if: ${{ github.actor != 'dependabot[bot]' && steps.has.outputs.secrets == 'true' }}
+        uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+          registry: docker.appdirect.tools
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435
+        with:
+          cache-binary: ${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && true || false }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392
+        with:
+          image: docker.appdirect.tools/tonistiigi/binfmt:latest
+          cache-image: ${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' ) && true || false }}
+
+      ## We need to build AMD64 and ARM64 images separately to enable docker cache
+      - name: Build AMD64 image and store cache
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
+        with:
+          context: executables
+          file: executables/${{ matrix.executable }}-Dockerfile
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=buildkit-amd64
+          cache-to: ${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' ) && 'type=gha,mode=max,scope=buildkit-amd64' || 'type=local,dest=/tmp/' }}
+
+      - name: Build ARM64 image and store cache
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
+        with:
+          context: executables
+          file: executables/${{ matrix.executable }}-Dockerfile
+          platforms: linux/arm64
+          push: false
+          cache-from: type=gha,scope=buildkit-arm64
+          cache-to: ${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' ) && 'type=gha,mode=max,scope=buildkit-arm64' || 'type=local,dest=/tmp/' }}
+
+      - name: Build and push Docker images
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
+        with:
+          context: executables
+          file: executables/${{ matrix.executable }}-Dockerfile
+          platforms: linux/amd64,linux/arm64
+          # Only push if not a dependabot PR, Docker secrets are available, and repo is migrated
+          push: ${{ inputs.repo-migrated && github.actor != 'dependabot[bot]' && steps.has.outputs.secrets == 'true' }}
+          tags: docker.appdirect.tools/${{ needs.tests.outputs.cleaned_repo_name }}/${{ matrix.executable }}:${{ needs.tests.outputs.docker_tag }}

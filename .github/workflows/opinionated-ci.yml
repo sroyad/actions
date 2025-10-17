@@ -1,0 +1,367 @@
+name: 'Opinionated CI'
+
+on:
+  workflow_call:
+    inputs:
+      repo-name:
+        required: false
+        type: string
+        default: ${{ github.event.repository.name }}
+      repo-tag:
+        required: false
+        type: string
+        default: ${{ github.ref }}
+      repo-sha:
+        required: false
+        type: string
+        default: ${{ github.sha }}
+    secrets:
+      TOKEN_GITHUB_WRITE:
+        required: false
+      SONAR_TOKEN:
+        required: false
+      SONAR_HOST_URL:
+        required: false
+      DOCKER_USERNAME:
+        required: false
+      DOCKER_PASSWORD:
+        required: false
+
+jobs:
+  ghas:
+    name: 'Check GHAS Status'
+    runs-on: appdirect-self-hosted-runners
+    steps:
+      - name: Check GHAS enabled
+        id: ghas
+        run: |
+          echo "Checking GHAS status for ${{ inputs.repo-name }}"
+          response_code=$(curl -s -o /dev/null -w "%{http_code}" --header "Authorization: Bearer ${{secrets.TOKEN_GITHUB_WRITE || secrets.GITHUB_TOKEN}}" https://api.github.com/repos/AppDirect/${{ inputs.repo-name }}/code-scanning/analyses)
+          if [ "$response_code" == "403" ]; then
+            advanced_security_enabled="disabled"
+          else
+            advanced_security_enabled="enabled"
+          fi
+          echo "GHAS enabled: $advanced_security_enabled"
+          echo "ghas_enabled=$advanced_security_enabled" >> "$GITHUB_OUTPUT"
+
+      - name: Notify in the report the necessary remediation steps
+        if: ${{ steps.ghas.outputs.ghas_enabled == 'disabled' }}
+        run: |
+          echo "GHAS is disabled for this repository. Please contact #devops-support to enable it." >> "$GITHUB_STEP_SUMMARY"
+
+  probe-language:
+    needs: ghas
+    name: 'Probe Language'
+    runs-on: appdirect-self-hosted-runners
+    outputs:
+      go: ${{ steps.language.outputs.go }}
+      javascript: ${{ steps.language.outputs.javascript }}
+      typescript: ${{ steps.language.outputs.typescript }}
+      java: ${{ steps.java.outputs.java }}
+      runner: ${{ steps.runner.outputs.runner }}
+      jenkins: ${{ steps.jenkins.outputs.running }}
+      concourse: ${{ steps.jlr.outputs.concourse }}
+    steps:
+      - name: Checkout the repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: AppDirect/${{ inputs.repo-name }}
+          ref: ${{ inputs.repo-tag }}
+          token: ${{ secrets.TOKEN_GITHUB_WRITE || secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: API call to language
+        id: github-language
+        run: |
+          echo "Probing language for ${{ inputs.repo-name }}"    
+          curl --request GET --header "Authorization: Bearer ${{secrets.TOKEN_GITHUB_WRITE || secrets.GITHUB_TOKEN}}" https://api.github.com/repos/AppDirect/${{ inputs.repo-name }}/languages 2>/dev/null > language.json
+          
+          # Check how many languages the API returned
+          language_count=$(jq 'keys | length' language.json)
+          echo "API returned $language_count languages"
+          
+          go=$(jq 'with_entries(.key |= ascii_downcase)|has("go")' language.json)
+          javascript=$(jq 'with_entries(.key |= ascii_downcase)|has("javascript")' language.json)
+          typescript=$(jq 'with_entries(.key |= ascii_downcase)|has("typescript")' language.json)
+          java=$(jq 'with_entries(.key |= ascii_downcase)|has("java")' language.json)
+
+          javasize=0
+          if [ "$java" == "true" ]; then
+            javasize=$(jq 'with_entries(.key |= ascii_downcase)|.java' language.json)
+          fi
+
+          echo "Go: $go, JavaScript: $javascript, TypeScript: $typescript, Java: $java ($javasize bytes)"
+          { echo "language_count=$language_count";
+          echo "go=$go";
+          echo "javascript=$javascript";
+          echo "typescript=$typescript";
+          echo "java=$java";
+          echo "javasize=$javasize"; } >> "$GITHUB_OUTPUT"
+
+      - name: Check if API returned any languages
+        id: check-api
+        run: |
+          # Check if API returned no languages (language_count is 0)
+          if [ "${{ steps.github-language.outputs.language_count }}" == "0" ]; then
+            echo "API returned no languages, will use linguist fallback"
+            echo "api_has_languages=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "API returned ${{ steps.github-language.outputs.language_count }} languages, no fallback needed"
+            echo "api_has_languages=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Ruby
+        if: ${{ steps.check-api.outputs.api_has_languages == 'false' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev zlib1g-dev
+          sudo apt-get install -y ruby-full rubygems libicu-dev pkg-config cmake
+          ruby -v
+          gem -v
+      
+      - name: Install linguist
+        if: ${{ steps.check-api.outputs.api_has_languages == 'false' }}
+        run: |
+          echo "Installing github-linguist gem..."
+          sudo gem install github-linguist
+          github-linguist --version
+
+      - name: Run linguist fallback
+        id: linguist
+        if: ${{ steps.check-api.outputs.api_has_languages == 'false' }}
+        run: |
+          echo "Running linguist to detect languages from checked-out code..."
+          github-linguist --breakdown --json > linguist.json || echo "{}" > linguist.json
+          
+          # Check if linguist found any languages
+          if [ -s linguist.json ] && [ "$(jq 'keys | length' linguist.json)" -gt 0 ]; then
+            echo "Linguist detected languages successfully"
+            cat linguist.json
+          else
+            echo "Linguist did not detect any languages"
+            echo "{}" > linguist.json
+          fi
+
+      - name: Parse linguist output and override language detection
+        id: linguist-parse
+        if: ${{ steps.check-api.outputs.api_has_languages == 'false' }}
+        run: |
+          # Parse linguist output and check for supported languages
+          go=$(jq 'has("Go")' linguist.json)
+          javascript=$(jq 'has("JavaScript")' linguist.json)
+          typescript=$(jq 'has("TypeScript")' linguist.json)
+          java=$(jq 'has("Java")' linguist.json)
+          
+          # Get sizes (default to 0 if language not found)
+          javasize=0
+          if [ "$java" == "true" ]; then
+            javasize=$(jq '.Java.size // 0' linguist.json)
+          fi
+          
+          echo "Linguist results - Go: $go, JavaScript: $javascript, TypeScript: $typescript, Java: $java ($javasize bytes)"
+          
+          # Override the language step outputs with linguist results
+          { echo "go=$go";
+          echo "javascript=$javascript";
+          echo "typescript=$typescript";
+          echo "java=$java";
+          echo "javasize=$javasize"; } >> "$GITHUB_OUTPUT"
+
+      - name: Consolidate language detection results
+        id: language
+        run: |
+          # Merge API and linguist results into a single set of outputs
+          # All subsequent steps will reference this step only
+          if [ "${{ steps.check-api.outputs.api_has_languages }}" == "false" ]; then
+            echo "Using linguist results for language detection"
+            go="${{ steps.linguist-parse.outputs.go }}"
+            javascript="${{ steps.linguist-parse.outputs.javascript }}"
+            typescript="${{ steps.linguist-parse.outputs.typescript }}"
+            java="${{ steps.linguist-parse.outputs.java }}"
+            javasize="${{ steps.linguist-parse.outputs.javasize }}"
+          else
+            echo "Using GitHub API results for language detection"
+            go="${{ steps.github-language.outputs.go }}"
+            javascript="${{ steps.github-language.outputs.javascript }}"
+            typescript="${{ steps.github-language.outputs.typescript }}"
+            java="${{ steps.github-language.outputs.java }}"
+            javasize="${{ steps.github-language.outputs.javasize }}"
+          fi
+          
+          echo "Final results - Go: $go, JavaScript: $javascript, TypeScript: $typescript, Java: $java ($javasize bytes)"
+          { echo "go=$go";
+          echo "javascript=$javascript";
+          echo "typescript=$typescript";
+          echo "java=$java";
+          echo "javasize=$javasize"; } >> "$GITHUB_OUTPUT"
+
+      - name: Log linguist fallback usage
+        if: ${{ steps.check-api.outputs.api_has_languages == 'false' }}
+        run: |
+          { echo "## Language Detection: Linguist Fallback Used";
+          echo "";
+          echo "The GitHub Languages API returned no languages (common for repos with no commits on default branch).";
+          echo "Installed and used github-linguist gem to analyze the checked-out code directly.";
+          echo "";
+          echo "**Detected Languages:**";
+          echo "- Go: ${{ steps.language.outputs.go }}";
+          echo "- Java: ${{ steps.language.outputs.java }}";
+          echo "- JavaScript: ${{ steps.language.outputs.javascript }}";
+          echo "- TypeScript: ${{ steps.language.outputs.typescript }}"; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report the languages is unsupported in the summary
+        if: ${{ steps.language.outputs.go == 'false' && steps.language.outputs.java == 'false' && steps.language.outputs.javascript == 'false' && steps.language.outputs.typescript == 'false' }}
+        run: |
+          { echo "This repository does not use Go, Java, JavaScript or TypeScript. No GHAS will be run.";
+          echo "If you are blocked by CodeQL update your teams repository definition accordingly by using \`defaultProfile: exclude-required-status-check\` and request infosec review."; } >> "$GITHUB_STEP_SUMMARY"
+
+
+      - name: Check if Java is disabled
+        id: check-java
+        if: ${{ steps.language.outputs.java == 'true' }}
+        run: |
+          if [ -f .deployments/config.yaml ]; then
+            java_disabled=$(yq '.integration.java.disabled // false' .deployments/config.yaml)
+          else
+            java_disabled=false
+          fi
+          echo "java_disabled=$java_disabled"
+          echo "java_disabled=$java_disabled" >> "$GITHUB_OUTPUT"
+
+      - name: Check if Java is disabled
+        id: java
+        run: |
+          if [ "${{ steps.check-java.outputs.java_disabled }}" == "true" ]; then
+            java=false
+          else
+            java=${{ steps.language.outputs.java }}
+          fi
+          echo "java=$java"
+          echo "java=$java" >> "$GITHUB_OUTPUT"
+
+      - name: Check if Jenkins is running
+        id: jenkins
+        run: |
+          if [[ -e "Jenkinsfile" ]]; then
+            echo "Jenkinsfile found"
+            echo "running=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Jenkinsfile not found"
+            echo "running=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Select runner
+        id: runner
+        run: |
+          runner="appdirect-self-hosted-runners"
+          if [ "${{ steps.java.outputs.java }}" == "true" ]; then
+            javasize=${{ steps.language.outputs.javasize }}
+            # This is just a guess, Java code base larger than 1MB would need a good size runner
+            if [ $javasize -gt 1000000 ]; then
+              runner="appdirect-self-hosted-java-runner"
+              # This is just a guess, Java code base larger than 30MB would need a larger runner
+              if [ $javasize -gt 30000000 ]; then
+                runner="appdirect-self-hosted-java-large-runner"
+              fi
+            fi
+          fi
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+
+      - name: Check if the repository is a JLR one
+        id: jlr
+        env:
+          REPO_NAME: ${{ inputs.repo-name }}
+        run: |
+          concourse="false"
+          if [[ "$REPO_NAME" == "jlr-*" ]]; then
+            concourse="true"
+          fi
+          echo "concourse=$concourse" >> "$GITHUB_OUTPUT"
+
+  java-node-ghas:
+    name: 'Build less run for Java and Node GHAS'
+    needs: [probe-language, ghas]
+    if: ${{ needs.probe-language.outputs.java == 'true' || needs.probe-language.outputs.javascript == 'true' || needs.probe-language.outputs.typescript == 'true' }}
+    uses: ./.github/workflows/ghas.yml
+    secrets: inherit
+    with:
+      repo-name: ${{ inputs.repo-name }}
+      repo-tag: ${{ inputs.repo-tag }}
+      repo-sha: ${{ inputs.repo-sha }}
+      java: ${{ needs.probe-language.outputs.java == 'true' }}
+      javascript: ${{ needs.probe-language.outputs.javascript == 'true' }}
+      typescript: ${{ needs.probe-language.outputs.typescript == 'true' }}
+      runner: ${{ needs.probe-language.outputs.runner }}
+
+  go-ci:
+    name: 'Run tests and GHAS for Go'
+    needs: [probe-language, ghas]
+    if: ${{ needs.probe-language.outputs.go == 'true' }}
+    uses: ./.github/workflows/opinionated-ci-go.yml
+    secrets: inherit
+    with:
+      repo-name: ${{ inputs.repo-name }}
+      repo-tag: ${{ inputs.repo-tag }}
+      repo-sha: ${{ inputs.repo-sha }}
+      repo-migrated: ${{ needs.probe-language.outputs.jenkins == 'false' && needs.probe-language.outputs.concourse == 'false' }}
+  
+  tag:
+    name: 'Tag branch with semver tag when called'
+    needs: [probe-language, go-ci]
+    uses: ./.github/workflows/tag.yml
+    if: ${{ needs.probe-language.outputs.jenkins == 'false' && needs.probe-language.outputs.concourse == 'false' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/develop') }}
+    secrets: inherit
+    with:
+      do: true
+
+  retag-docker-images:
+    name: 'Retag Docker images with semantic version'
+    needs: [go-ci, tag]
+    if: ${{ needs.go-ci.outputs.docker_tag != '' && needs.tag.outputs.created == 'true' }}
+    runs-on: appdirect-self-hosted-runners
+    steps:
+      - name: Install regctl
+        uses: regclient/actions/regctl-installer@223a7206e6d5effd103ffb734d5f695b29a5e9bb
+        with:
+          release: 'main'
+
+      - name: regctl login
+        uses: regclient/actions/regctl-login@9db7ecb1766d2dccdd14d92105d1c8ffeb7e9835
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+          registry: docker.appdirect.tools
+
+      - name: Retag Docker images with semantic version
+        env:
+          REPO_NAME: ${{ inputs.repo-name }}
+          CLEANED_REPO_NAME: ${{ needs.go-ci.outputs.cleaned_repo_name }}
+          BUILD_TAG: ${{ needs.go-ci.outputs.docker_tag }}
+          FINAL_TAG: ${{ needs.tag.outputs.tag }}
+          EXECUTABLES_LIST: ${{ needs.go-ci.outputs.executables }}
+        run: |
+          # shellcheck disable=SC2153
+          echo "=== Retagging Docker images ==="
+          echo "Repository: $REPO_NAME"
+          echo "Cleaned repository name: $CLEANED_REPO_NAME"
+          echo "Build tag: $BUILD_TAG"
+          echo "Final tag: $FINAL_TAG"
+          echo "Executables: $EXECUTABLES_LIST"
+          
+          # Parse executables JSON and retag each image
+          executables=$(echo "$EXECUTABLES_LIST" | jq -r '.executable[]')
+          
+          echo "Retagging images from build tag to semantic version..."
+          echo
+          
+          # Retag each executable's image using cleaned repository name
+          for executable in $executables; do
+            source_image="docker.appdirect.tools/$CLEANED_REPO_NAME/$executable:$BUILD_TAG"
+            target_image="docker.appdirect.tools/$CLEANED_REPO_NAME/$executable:$FINAL_TAG"
+            
+            echo "🔄 Retagging: $source_image → $target_image"
+            regctl image copy "$source_image" "$target_image"
+          done
+          
+          echo "✅ All images retagged from '$BUILD_TAG' to '$FINAL_TAG'"

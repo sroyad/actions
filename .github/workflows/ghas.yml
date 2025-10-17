@@ -1,0 +1,92 @@
+name: 'GHAS - No build'
+
+on:
+  workflow_call:
+    inputs:
+      repo-name:
+        required: false
+        type: string
+        default: ${{ github.event.repository.name }}
+      repo-tag:
+        required: false
+        type: string
+        default: ${{ github.ref }}
+      repo-sha:
+        required: false
+        type: string
+        default: ${{ github.sha }}
+      java:
+        required: false
+        type: boolean
+      javascript:
+        required: false
+        type: boolean
+      typescript:
+        required: false
+        type: boolean
+      runner:
+        required: true
+        type: string
+    secrets:
+      TOKEN_GITHUB_WRITE:
+        required: false
+
+jobs:
+  analyze:
+    name: 'Run GHAS as GitHub Action'
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: AppDirect/${{ inputs.repo-name }}
+          ref: ${{ inputs.repo-tag }}
+          token: ${{ secrets.TOKEN_GITHUB_WRITE || secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Get repository language
+        id: probe
+        run: |
+          languages=""
+          if [[ "${{ inputs.java }}" == "true" ]]; then
+            languages="java"
+          else
+            echo "Java is disabled"
+          fi
+          if [[ "${{ inputs.javascript }}" == "true" ]]; then
+            languages="${languages:+$languages,}javascript"
+          else
+            echo "JavaScript is disabled"
+          fi
+          if [[ "${{ inputs.typescript }}" == "true" ]]; then
+            languages="${languages:+$languages,}typescript"
+          else
+            echo "TypeScript is disabled"
+          fi
+          echo "Found languages: $languages"
+          echo "languages=$languages" >> "$GITHUB_OUTPUT"
+
+      # Needed by CodeQL for some JavaScript case
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: 20
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@f443b600d91635bebf5b0d9ebc620189c0d6fba5
+        with:
+          languages: ${{ steps.probe.outputs.languages }}
+          build-mode: none
+          config-file: ./.github/codeql-config/codeql-config.yml
+          queries: security-extended,security-and-quality,./.github/codeql-config/queries
+          ram: 8192
+          threads: 0
+          timeout: 900
+    
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@f443b600d91635bebf5b0d9ebc620189c0d6fba5
+        with:
+          category: "/language:${{ steps.probe.outputs.languages }}/high-precision"
+          ref: ${{ inputs.repo-tag }}
+          sha: ${{ inputs.repo-sha }}
+          upload: ${{github.repository != 'AppDirect/actions' && 'always' || 'never'}}
+    
